@@ -1,0 +1,23 @@
+# ============================================================================
+# PUBLIC REPOSITORY — KEEP RAW DIAGNOSTIC EVIDENCE OUT
+# ----------------------------------------------------------------------------
+# This repo is intentionally public. Raw diagnostic evidence must NEVER be
+# committed: these artifacts routinely contain PII such as the computer name,
+# the Windows account name (often embedded in file paths), and hardware /
+# battery serial numbers. Keep raw evidence outside the repo (e.g. on the
+# Desktop). Any evidence that MUST be included has to be sanitized first so it
+# can withstand public review — strip machine names, account names, and
+# serial numbers before committing.
+# ============================================================================
+
+# --- Diagnostic evidence artifacts (raw captures — never commit) ---
+dgpu-repro-log.txt
+*.evtx
+powercfg-*.txt
+battery-*.html
+energy-*.html
+
+# --- OS / editor cruft ---
+Thumbs.db
+Desktop.ini
+.DS_Store
