@@ -6,7 +6,7 @@ This document specifies a hypothesis-driven diagnostic and remediation plan for 
 
 The plan is intended for a software engineer who is not a Windows-internals specialist and who depends on this machine as critical daily-driver infrastructure. Accordingly, every diagnostic and remediation step must be explicit and must prefer reversible and observational actions before riskier ones. No external backup solution is available, and both disk partitions sit at approximately 90% occupancy, so a full data backup of either partition is not possible. The plan therefore relies on a dual-boot recovery model: because the machine dual-boots Windows 11 and Windows 10 on separate partitions, only one partition needs to remain functional to retain access to data. Any action that could compromise both partitions simultaneously - whole-disk operations, partition-table changes, changes to the shared boot manager or EFI System Partition, and UEFI/firmware flashing - is forbidden and out of scope. Partition-scoped risky actions remain permitted because the intact other partition is the safety net, and they are gated behind a best-effort Windows System Restore point (where free disk space permits) plus a documented per-step reversal.
 
-The plan combines diagnosis and remediation in a single deliverable: for each hypothesis that is confirmed, the plan documents the corresponding fix or mitigation. Evidence is gathered exclusively with tooling built into Windows (Event Viewer, Reliability Monitor, Device Manager, powercfg, and driver-version inspection); no third-party software may be installed. A scripted launch of Blender 2.93 with its default scene is used as the deterministic reproduction of the failure, which is currently 100% reproducible.
+The plan combines diagnosis and remediation in a single deliverable: for each hypothesis that is confirmed, the plan documents the corresponding fix or mitigation. Evidence is gathered exclusively with tooling built into Windows (Event Viewer, Reliability Monitor, Device Manager, powercfg, and driver-version inspection); no third-party software may be installed. A scripted launch of Blender 2.93 (with its default scene or a heavy `.blend` file) is used as the deterministic reproduction of the failure. The failure manifests in two observed modes: (1) dGPU disconnection within seconds of launching a dGPU-dependent application, and (2) a full system BSOD with stop code **DRIVER_POWER_STATE_FAILURE (0x9F)** when a heavy GPU workload is opened. The latter was observed on 2026-07-10 when a complex `.blend` scene was loaded after Blender started normally with the default scene. Both modes occur exclusively on Windows 11; three consecutive harness runs on Windows 10 (build 19045) produced no failures, confirming the Win10 baseline as known-good.
 
 This repository is intentionally public. The diagnostic evidence artifacts (Event Viewer / .evtx exports, powercfg dumps, battery reports, energy reports, and the Reproduction_Harness log dgpu-repro-log.txt) commonly embed personally identifiable information such as the computer name, the Windows user account name in file paths, and hardware or battery serial numbers. Accordingly, raw evidence is kept outside the repository working copy by default, any committed content is sanitized of PII, no credentials or secrets are committed, and all repository content must be able to withstand public review.
 
@@ -18,7 +18,7 @@ This repository is intentionally public. The diagnostic evidence artifacts (Even
 - **Windows_11_Environment**: The Windows 11 partition of the Target_Machine on which the dGPU disconnection failure occurs.
 - **Windows_10_Baseline**: The dual-boot Windows 10 partition of the Target_Machine that runs the same workloads without failure and is used as the known-good reference for comparison.
 - **Reproduction_Harness**: A scripted procedure that launches Blender 2.93 with its default scene to deterministically provoke the dGPU disconnection failure.
-- **Disconnection_Event**: The observed failure in which the dGPU stops responding, is removed, or reports an error within seconds of a dGPU-dependent application launch.
+- **Disconnection_Event**: The observed failure in which the dGPU stops responding, is removed, or reports an error within seconds of a dGPU-dependent application launch. In its most severe form, the system may BSOD with DRIVER_POWER_STATE_FAILURE (stop code 0x9F) when a heavy GPU workload exceeds the power-state transition tolerance.
 - **Built_In_Tooling**: Diagnostic utilities included with Windows, limited to Event Viewer, Reliability Monitor, Device Manager, powercfg, and Windows-native driver-version inspection.
 - **Baseline_Comparison**: A documented difference (diff) between the Windows_11_Environment and the Windows_10_Baseline across driver versions, power policy, PCIe and hot-plug settings, and event logs.
 - **Recovery_Point**: The dual-boot recovery guarantee that a Risky_Step must not violate. It does NOT depend on an external or full data backup (none is available, and both partitions are approximately 90% full). A valid Recovery_Point consists of all of the following: (a) the Other_Partition remaining independently bootable and able to access its data, (b) a Windows System Restore point on the affected partition where free disk space permits (best-effort, not mandatory), and (c) a documented per-step reversal procedure for the action being performed.
@@ -41,11 +41,12 @@ This repository is intentionally public. The diagnostic evidence artifacts (Even
 
 #### Acceptance Criteria
 
-1. THE Diagnostic_Plan SHALL define a Reproduction_Harness that launches Blender 2.93 with its default scene on the Windows_11_Environment.
+1. THE Diagnostic_Plan SHALL define a Reproduction_Harness that launches Blender 2.93 with its default scene on the Windows_11_Environment, and SHALL support an optional heavy `.blend` file parameter to provoke the load-dependent failure path.
 2. THE Diagnostic_Plan SHALL specify the Reproduction_Harness as the single provocation used to test every Hypothesis.
-3. WHEN the Reproduction_Harness is executed on the Windows_11_Environment, THE Diagnostic_Plan SHALL define the observable criteria that classify the outcome as a Disconnection_Event.
+3. WHEN the Reproduction_Harness is executed on the Windows_11_Environment, THE Diagnostic_Plan SHALL define the observable criteria that classify the outcome as a Disconnection_Event, including a full system BSOD (DRIVER_POWER_STATE_FAILURE, stop code 0x9F) as the most severe classification.
 4. THE Diagnostic_Plan SHALL specify the Reproduction_Harness as a scripted procedure that the User can invoke without manual interaction beyond starting the script.
-5. THE Diagnostic_Plan SHALL record that the Disconnection_Event is reproducible on every execution of the Reproduction_Harness on the Windows_11_Environment prior to remediation.
+5. THE Diagnostic_Plan SHALL record that the Disconnection_Event is reproducible on every execution of the Reproduction_Harness on the Windows_11_Environment prior to remediation. (Note: the default scene may not trigger the failure on every run; the heavy-file provocation is more reliable.)
+6. THE Diagnostic_Plan SHALL record the observed DRIVER_POWER_STATE_FAILURE (stop code 0x9F) BSOD as evidence that the failure is power-state-transition related and load-dependent.
 
 ### Requirement 2: Evidence capture with built-in tooling only
 
@@ -72,6 +73,7 @@ This repository is intentionally public. The diagnostic evidence artifacts (Even
 4. THE Diagnostic_Plan SHALL produce a Baseline_Comparison of PCIe and hot-plug settings between the Windows_11_Environment and the Windows_10_Baseline.
 5. THE Diagnostic_Plan SHALL produce a Baseline_Comparison of event logs between the Windows_11_Environment and the Windows_10_Baseline.
 6. WHEN the Reproduction_Harness is executed on the Windows_10_Baseline, THE Diagnostic_Plan SHALL direct the User to record whether a Disconnection_Event occurs so that the baseline remains verified as known-good.
+7. (CONFIRMED 2026-07-10) The Reproduction_Harness was executed 3 consecutive times on the Windows_10_Baseline (build 19045, driver 31.0.15.3742). All 3 runs returned `No Disconnection_Event`. The Win10 baseline is verified known-good.
 
 ### Requirement 4: Reversible-first ordering
 

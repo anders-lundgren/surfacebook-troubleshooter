@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     repro-harness.ps1 — Surface Book 2 dGPU disconnect reproduction harness
     -----------------------------------------------------------------------
@@ -18,9 +18,15 @@ param(
     # Optional explicit path to blender.exe. If omitted, the script auto-detects 2.93.
     [string] $BlenderPath,
 
-    # Observation window in seconds. The failure is reported within seconds; 30s is
-    # a deliberate, deterministic margin (design Component 1).
-    [int] $ObservationSeconds = 30,
+    # Optional path to a heavy .blend file to open instead of the default scene.
+    # Rationale: the DRIVER_POWER_STATE_FAILURE (0x9F) BSOD was observed only when
+    # Blender opened a complex scene, not the lightweight default startup. Passing a
+    # heavy file stresses the dGPU harder and provokes the power-state failure path.
+    [string] $BlendFile,
+
+    # Observation window in seconds. 60s minimum recommended — heavy scenes with
+    # rendered viewport may take longer to trigger the power-state failure.
+    [int] $ObservationSeconds = 60,
 
     # Where to write the log. Defaults to the Desktop so a non-specialist can find it.
     [string] $LogPath = "$env:USERPROFILE\Desktop\dgpu-repro-log.txt"
@@ -62,6 +68,25 @@ Note "=== RUN START ==="
 $os = Get-CimInstance Win32_OperatingSystem
 Note ("Windows build: {0} (build {1}) / {2}" -f $os.Version, $os.BuildNumber, [System.Environment]::OSVersion.VersionString)
 
+# --- 1b. Power source detection (AC vs battery) ------------------------------------
+$powerStatus = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+$onAC = if ($powerStatus -and $powerStatus.BatteryStatus -eq 2) { $true }
+        elseif ($powerStatus -and $powerStatus.BatteryStatus -eq 1) { $false }
+        else { $null }
+$powerLabel = if ($onAC -eq $true) { 'AC (plugged in)' }
+              elseif ($onAC -eq $false) { 'BATTERY (unplugged)' }
+              else { 'UNKNOWN' }
+Note "Power source: $powerLabel"
+if ($onAC -eq $false) {
+    Note "*** WARNING: Running on battery. Sustained dGPU load may deplete the base battery and trigger a power-state crash. ***"
+}
+
+# Log initial battery levels
+$initBatteries = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
+foreach ($bat in $initBatteries) {
+    Note ("Initial battery '$($bat.Name)': $($bat.EstimatedChargeRemaining)%% (status=$($bat.BatteryStatus))")
+}
+
 # --- 2. Locate Blender 2.93 (auto-detect, then fall back to the -BlenderPath param) -
 if (-not $BlenderPath) {
     $candidates = @(
@@ -93,20 +118,129 @@ $before = Get-DgpuState
 Note ("dGPU BEFORE: present={0} name='{1}' driver={2} availability={3} errorCode={4}" -f `
         $before.Present, $before.Name, $before.DriverVersion, $before.Availability, $before.ConfigErrorCode)
 
-# --- 4. Launch Blender with its default scene (no interaction) -----------------------
-# No file argument => Blender opens its default startup scene. -PassThru gives us the
-# process object so we can detect a crash/exit within the observation window.
-try {
-    $proc = Start-Process -FilePath $BlenderPath -PassThru -ErrorAction Stop
-} catch {
-    Note "OUTCOME: HARNESS ERROR — failed to launch Blender: $($_.Exception.Message)"
-    Note "=== RUN END ==="
-    return
-}
-Note "Blender launched with default scene (PID $($proc.Id)). Observing for $ObservationSeconds s..."
+# --- 4. Launch Blender (default scene or a specified .blend file) ----------------
+# If -BlendFile is provided and exists, pass it as an argument so Blender opens that
+# scene. Otherwise, no file argument => Blender opens its default startup scene.
+# -PassThru gives us the process object so we can detect a crash/exit.
+#
+# GPU stress: we write a small Python script to a temp file that switches every
+# 3D Viewport to RENDERED shading mode after the file loads. This forces Blender's
+# Eevee (or Cycles, if configured) to continuously render the viewport — far more
+# demanding than the default solid shading and more representative of real workloads
+# that trigger the BSOD. Using a temp .py file avoids argument-escaping issues with
+# --python-expr and multi-line code.
 
-# --- 5. Deterministic observation window --------------------------------------------
-Start-Sleep -Seconds $ObservationSeconds
+$renderScriptPath = Join-Path $env:TEMP 'dgpu_harness_rendered_mode.py'
+@"
+import bpy, time
+# Small delay to let the UI initialize after file load
+time.sleep(3)
+# Switch all 3D viewports to rendered shading mode
+for window in bpy.context.window_manager.windows:
+    for area in window.screen.areas:
+        if area.type == 'VIEW_3D':
+            for space in area.spaces:
+                if space.type == 'VIEW_3D':
+                    space.shading.type = 'RENDERED'
+print('HARNESS: All viewports set to RENDERED shading mode.')
+"@ | Set-Content -Path $renderScriptPath -Encoding UTF8
+
+if ($BlendFile) {
+    if (-not (Test-Path $BlendFile)) {
+        Note "OUTCOME: HARNESS ERROR — BlendFile not found: '$BlendFile'."
+        Note "=== RUN END ==="
+        return
+    }
+    Note "BlendFile: $BlendFile (heavy scene + rendered viewport mode)"
+    try {
+        $blenderArgs = "`"$BlendFile`" --python `"$renderScriptPath`""
+        $proc = Start-Process -FilePath $BlenderPath -ArgumentList $blenderArgs -PassThru -ErrorAction Stop
+    } catch {
+        Note "OUTCOME: HARNESS ERROR — failed to launch Blender: $($_.Exception.Message)"
+        Note "=== RUN END ==="
+        return
+    }
+    Note "Blender launched with heavy scene + RENDERED viewport (PID $($proc.Id)). Observing for $ObservationSeconds s..."
+} else {
+    try {
+        $blenderArgs = "--python `"$renderScriptPath`""
+        $proc = Start-Process -FilePath $BlenderPath -ArgumentList $blenderArgs -PassThru -ErrorAction Stop
+    } catch {
+        Note "OUTCOME: HARNESS ERROR — failed to launch Blender: $($_.Exception.Message)"
+        Note "=== RUN END ==="
+        return
+    }
+    Note "Blender launched with default scene + RENDERED viewport (PID $($proc.Id)). Observing for $ObservationSeconds s..."
+}
+
+# --- 5. Active observation window with battery SOC monitoring -----------------------
+# Instead of a blind sleep, we poll battery state every 10 seconds during the window.
+# The Surface Book 2 has two batteries: one in the tablet (clipboard) and one in the
+# base (where the dGPU lives). A critical SOC drop in the base battery is the key
+# signal for H1 (power delivery under sustained load).
+Note "Monitoring battery SOC every 10s during observation window..."
+
+$pollInterval = 10
+$elapsed = 0
+$socReadings = @()
+
+while ($elapsed -lt $ObservationSeconds) {
+    Start-Sleep -Seconds $pollInterval
+    $elapsed += $pollInterval
+
+    # Check if Blender crashed during the interval
+    if ($proc.HasExited) {
+        Note "Blender exited at ~${elapsed}s into observation (exit code $($proc.ExitCode))."
+        break
+    }
+
+    # Poll battery state
+    $batteries = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
+    $reading = @()
+    foreach ($bat in $batteries) {
+        $reading += [PSCustomObject]@{
+            Name   = $bat.Name
+            Charge = $bat.EstimatedChargeRemaining
+            Status = $bat.BatteryStatus  # 1=discharging, 2=AC, 3=charged, 4=low, 5=critical
+        }
+        $statusLabel = switch ([int]$bat.BatteryStatus) {
+            1 { 'Discharging' }
+            2 { 'AC/Charging' }
+            3 { 'Fully Charged' }
+            4 { 'LOW' }
+            5 { 'CRITICAL' }
+            default { "Unknown($($bat.BatteryStatus))" }
+        }
+        # Only log if discharging or abnormal
+        if ($bat.BatteryStatus -ne 2 -or $elapsed -eq $pollInterval -or $elapsed -ge ($ObservationSeconds - $pollInterval)) {
+            Note ("  [${elapsed}s] Battery '$($bat.Name)': ${statusLabel} @ $($bat.EstimatedChargeRemaining)%%")
+        }
+        # Alert on critical SOC
+        if ($bat.BatteryStatus -eq 5 -or ($bat.EstimatedChargeRemaining -and $bat.EstimatedChargeRemaining -le 10)) {
+            Note "  *** CRITICAL SOC WARNING: '$($bat.Name)' at $($bat.EstimatedChargeRemaining)%% — dGPU power starvation likely imminent ***"
+        }
+    }
+    $socReadings += [PSCustomObject]@{ ElapsedSec = $elapsed; Batteries = $reading }
+
+    # Also check dGPU is still present mid-observation
+    $midGpu = Get-DgpuState
+    if (-not $midGpu.Present -or $midGpu.ConfigErrorCode -ne 0) {
+        Note "  *** dGPU fault detected at ~${elapsed}s: present=$($midGpu.Present) errorCode=$($midGpu.ConfigErrorCode) ***"
+        break
+    }
+}
+
+# Log final SOC summary
+if ($socReadings.Count -gt 0) {
+    $firstReading = $socReadings[0].Batteries
+    $lastReading = $socReadings[-1].Batteries
+    for ($i = 0; $i -lt $firstReading.Count; $i++) {
+        $startCharge = $firstReading[$i].Charge
+        $endCharge = $lastReading[$i].Charge
+        $delta = if ($startCharge -and $endCharge) { $startCharge - $endCharge } else { 'n/a' }
+        Note ("SOC summary '$($firstReading[$i].Name)': start=${startCharge}%% end=${endCharge}%% delta=${delta}%%")
+    }
+}
 
 # --- 6. Re-query dGPU AFTER the window (the 'absent/errored-after' half) -------------
 $after       = Get-DgpuState

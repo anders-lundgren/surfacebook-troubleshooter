@@ -16,6 +16,7 @@ dgpu-repro-log.txt
 powercfg-*.txt
 battery-*.html
 energy-*.html
+reports/
 
 # --- OS / editor cruft ---
 Thumbs.db

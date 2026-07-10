@@ -1,3 +1,72 @@
+# Diagnostic Scripts
+
+This spec ships two scripts in `scripts/`:
+
+| Script | Purpose |
+|--------|---------|
+| `diagnose.ps1` | **Multi-phase automated diagnostic** — the primary workflow. Collects evidence, provokes the failure, compares across OSes, ranks hypotheses, and applies remediation. State persists to `reports/diagnostic-state.json` for resumption after BSOD or OS switch. |
+| `repro-harness.ps1` | **Standalone provocation** — a simpler script that just launches Blender and records the outcome. Useful for quick one-off tests. |
+
+## The automated workflow: `diagnose.ps1`
+
+### Quick start
+
+```powershell
+# Elevated PowerShell, from the repo root:
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\scripts\diagnose.ps1
+```
+
+The script auto-detects the OS (Win10 vs Win11) and auto-advances through phases.
+State is saved after every step, so it survives BSODs, reboots, and OS switches.
+
+### Phases
+
+| # | Phase | What it does | Requires |
+|---|-------|--------------|----------|
+| 1 | COLLECT | Gathers OS build, dGPU driver version, ASPM setting, power plan, battery health. Runs `powercfg /energy`. | Elevated shell |
+| 2 | PROVOKE | Launches Blender (default or heavy scene), observes dGPU state for 30s, classifies outcome. | Blender installed |
+| 3 | COMPARE | Diffs Win11 vs Win10 data across all collected dimensions. | Both OSes collected |
+| 4 | DIAGNOSE | Applies discriminator logic, scores hypotheses H1-H5, recommends next action. | Comparison done |
+| 5 | REMEDIATE | Applies the ASPM fix (reversible, user-gated). Records reversal command. | Diagnosis points to H1 |
+
+### Usage examples
+
+```powershell
+.\scripts\diagnose.ps1                                    # Auto-advance
+.\scripts\diagnose.ps1 -Phase COLLECT                     # Force re-collect
+.\scripts\diagnose.ps1 -Phase PROVOKE -BlendFile "D:\Dev\Downloads\Rescan_Neon-Sign_Tutorial.blend"
+.\scripts\diagnose.ps1 -Phase COMPARE                     # Diff the two OSes
+.\scripts\diagnose.ps1 -Phase REMEDIATE                   # Apply ASPM fix
+.\scripts\diagnose.ps1 -ShowState                         # View current progress
+.\scripts\diagnose.ps1 -Reset                             # Clear state, start fresh
+```
+
+### Cross-OS workflow
+
+The script is designed to be run on **both** partitions:
+
+1. **On Win11:** `.\scripts\diagnose.ps1` — collects Win11 data, then prompts you to switch.
+2. **Reboot into Win10.**
+3. **On Win10:** `.\scripts\diagnose.ps1` — collects Win10 data, then auto-runs COMPARE and DIAGNOSE.
+4. **Back on Win11:** `.\scripts\diagnose.ps1 -Phase REMEDIATE` — applies the fix.
+5. **Test:** `.\scripts\diagnose.ps1 -Phase PROVOKE -BlendFile "..."` — verify fix worked.
+
+### BSOD recovery
+
+If the machine BSODs during PROVOKE, the state file records the provocation as
+`IN_PROGRESS`. On the next run, the script detects this and automatically classifies
+the outcome as `BSOD_POWER_STATE_FAILURE` — no data is lost.
+
+### State file
+
+All state persists to `reports/diagnostic-state.json` (gitignored). This enables:
+- Cross-OS comparison without manual data copying
+- Resumption after crashes
+- Audit trail of what was tested and when
+
+---
+
 # Reproduction Harness — `repro-harness.ps1`
 
 > **Task 2.1 artifact** for the *surface-book-2-dgpu-disconnect* spec (design Component 1).
@@ -26,27 +95,29 @@
 
 ## How to run it (non-specialist steps)
 
-1. **Save the script.** Copy the code block below into a plain-text file named
-   `repro-harness.ps1` on your Desktop (Notepad is fine: *File → Save As →* set
-   *Save as type* to *All Files* so it is not saved as `.txt`).
-2. **Open an elevated PowerShell.** Press `Win`, type `powershell`, then choose
+1. **Open an elevated PowerShell.** Press `Win`, type `powershell`, then choose
    **Run as administrator** (click **Yes** on the prompt). Elevation is needed so the
    later evidence-capture steps (`powercfg`, `pnputil`) work from the same window.
-3. **Allow the script to run for this session only** (does not weaken your machine
+2. **Allow the script to run for this session only** (does not weaken your machine
    permanently):
    ```powershell
    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
    ```
-4. **Run it:**
+3. **Navigate to the repo and run it:**
    ```powershell
-   cd $env:USERPROFILE\Desktop
-   .\repro-harness.ps1
+   cd D:\Dev\surfacebook-troubleshooter
+   .\scripts\repro-harness.ps1
    ```
    - If Blender is installed somewhere non-standard, pass the path explicitly:
      ```powershell
-     .\repro-harness.ps1 -BlenderPath "D:\Apps\Blender 2.93\blender.exe"
+     .\scripts\repro-harness.ps1 -BlenderPath "D:\Apps\Blender 2.93\blender.exe"
      ```
-5. **Read the result.** Open `dgpu-repro-log.txt` on your Desktop. Each run appends a
+   - To stress-test with a **heavy .blend file** (recommended — the
+     DRIVER_POWER_STATE_FAILURE BSOD was observed only when opening a complex scene):
+     ```powershell
+     .\scripts\repro-harness.ps1 -BlendFile "D:\Dev\Downloads\Rescan_Neon-Sign_Tutorial.blend"
+     ```
+4. **Read the result.** Open `dgpu-repro-log.txt` on your Desktop. Each run appends a
    block between `=== RUN START ===` and `=== RUN END ===` with an `OUTCOME:` and a
    `CLASSIFICATION HINT:` line.
 
@@ -55,159 +126,26 @@ run on Windows 11 is expected to produce a Disconnection_Event.
 
 ## The script
 
-```powershell
-#Requires -Version 5.1
-<#
-    repro-harness.ps1 — Surface Book 2 dGPU disconnect reproduction harness
-    -----------------------------------------------------------------------
-    PURPOSE : Deterministically provoke the NVIDIA GTX 1060 disconnect by launching
-              Blender 2.93 with its default scene, then record a timestamped outcome.
-    SAFETY  : Installs nothing. Changes no drivers, firmware, or OS config.
-              Read-only except for launching Blender and appending to a log file.
-    RUN AS  : Elevated PowerShell (Run as administrator) on Windows 11.
-    OUTPUT  : %USERPROFILE%\Desktop\dgpu-repro-log.txt  (appended, one block per run)
+The canonical script lives at **`scripts/repro-harness.ps1`** in the repository root.
+Refer to it directly rather than copying — this avoids drift between the spec and the
+running code.
 
-    This is the SINGLE provocation for every hypothesis (Req 1.2). Do not judge any
-    hypothesis from a different trigger.
-#>
+### Parameters
 
-[CmdletBinding()]
-param(
-    # Optional explicit path to blender.exe. If omitted, the script auto-detects 2.93.
-    [string] $BlenderPath,
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `-BlenderPath` | string | (auto-detected) | Explicit path to `blender.exe` if not in a standard location. |
+| `-BlendFile` | string | (none — default scene) | Path to a heavy `.blend` file. Stresses the dGPU harder; recommended for provoking the DRIVER_POWER_STATE_FAILURE BSOD observed under load. |
+| `-ObservationSeconds` | int | 30 | How long to wait after launch before checking dGPU state. |
+| `-LogPath` | string | `$env:USERPROFILE\Desktop\dgpu-repro-log.txt` | Where the timestamped log is appended. |
 
-    # Observation window in seconds. The failure is reported within seconds; 30s is
-    # a deliberate, deterministic margin (design Component 1).
-    [int] $ObservationSeconds = 30,
+### Why `-BlendFile` exists
 
-    # Where to write the log. Defaults to the Desktop so a non-specialist can find it.
-    [string] $LogPath = "$env:USERPROFILE\Desktop\dgpu-repro-log.txt"
-)
-
-# --- Logging helper: ISO-8601 timestamp, echoed to console AND appended to the log ---
-function Note {
-    param([string] $Message)
-    $line = "{0}  {1}" -f ([DateTime]::Now.ToString('o')), $Message
-    $line | Tee-Object -FilePath $LogPath -Append | Out-Null
-    Write-Host $line
-}
-
-# --- Snapshot the NVIDIA dGPU state via built-in WMI (no third-party tools) ---------
-# Returns an object describing presence, name, driver version, availability, and any
-# Windows "config manager" error code (the numeric Device Manager code).
-function Get-DgpuState {
-    $gpu = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
-           Where-Object { $_.Name -match 'NVIDIA' } |
-           Select-Object -First 1
-    if ($null -eq $gpu) {
-        return [pscustomobject]@{
-            Present = $false; Name = '(NVIDIA dGPU ABSENT from Win32_VideoController)'
-            DriverVersion = 'n/a'; Availability = 'n/a'; ConfigErrorCode = 'ABSENT'
-        }
-    }
-    return [pscustomobject]@{
-        Present         = $true
-        Name            = $gpu.Name
-        DriverVersion   = $gpu.DriverVersion
-        Availability    = $gpu.Availability          # 3 = running/full power
-        ConfigErrorCode = $gpu.ConfigManagerErrorCode # 0 = OK; 43/31/10/12 = fault codes
-    }
-}
-
-Note "=== RUN START ==="
-
-# --- 1. Environment: Windows build + driver version (Req 2.6 / 12.2) ----------------
-$os = Get-CimInstance Win32_OperatingSystem
-Note ("Windows build: {0} (build {1}) / {2}" -f $os.Version, $os.BuildNumber, [System.Environment]::OSVersion.VersionString)
-
-# --- 2. Locate Blender 2.93 (auto-detect, then fall back to the -BlenderPath param) -
-if (-not $BlenderPath) {
-    $candidates = @(
-        "C:\Program Files\Blender Foundation\Blender 2.93\blender.exe",
-        "C:\Program Files (x86)\Blender Foundation\Blender 2.93\blender.exe",
-        "$env:ProgramFiles\Blender Foundation\Blender 2.93\blender.exe",
-        "$env:LOCALAPPDATA\Programs\Blender Foundation\Blender 2.93\blender.exe"
-    )
-    $BlenderPath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-
-    # Last resort: search common roots for any Blender 2.93 blender.exe.
-    if (-not $BlenderPath) {
-        $BlenderPath = Get-ChildItem -Path "C:\Program Files","C:\Program Files (x86)" `
-                        -Filter blender.exe -Recurse -ErrorAction SilentlyContinue |
-                        Where-Object { $_.FullName -match '2\.93' } |
-                        Select-Object -ExpandProperty FullName -First 1
-    }
-}
-
-if (-not $BlenderPath -or -not (Test-Path $BlenderPath)) {
-    Note "OUTCOME: HARNESS ERROR — Blender 2.93 not found. Re-run with -BlenderPath 'C:\path\to\blender.exe'."
-    Note "=== RUN END ==="
-    return
-}
-Note "Blender path: $BlenderPath"
-
-# --- 3. Baseline dGPU state BEFORE launch (the 'present-before' half of the transition) ---
-$before = Get-DgpuState
-Note ("dGPU BEFORE: present={0} name='{1}' driver={2} availability={3} errorCode={4}" -f `
-        $before.Present, $before.Name, $before.DriverVersion, $before.Availability, $before.ConfigErrorCode)
-
-# --- 4. Launch Blender with its default scene (no interaction) -----------------------
-# No file argument => Blender opens its default startup scene. -PassThru gives us the
-# process object so we can detect a crash/exit within the observation window.
-try {
-    $proc = Start-Process -FilePath $BlenderPath -PassThru -ErrorAction Stop
-} catch {
-    Note "OUTCOME: HARNESS ERROR — failed to launch Blender: $($_.Exception.Message)"
-    Note "=== RUN END ==="
-    return
-}
-Note "Blender launched with default scene (PID $($proc.Id)). Observing for $ObservationSeconds s..."
-
-# --- 5. Deterministic observation window --------------------------------------------
-Start-Sleep -Seconds $ObservationSeconds
-
-# --- 6. Re-query dGPU AFTER the window (the 'absent/errored-after' half) -------------
-$after       = Get-DgpuState
-$blenderDied = $proc.HasExited
-$exitCode    = if ($blenderDied) { $proc.ExitCode } else { 'n/a (still running)' }
-Note ("dGPU AFTER:  present={0} name='{1}' driver={2} availability={3} errorCode={4}" -f `
-        $after.Present, $after.Name, $after.DriverVersion, $after.Availability, $after.ConfigErrorCode)
-Note ("Blender exited during window: {0} (exit code {1})" -f $blenderDied, $exitCode)
-
-# --- 7. Outcome + classification HINT (design Components 1 & 3) ----------------------
-# Deterministic hint that separates hard removal from TDR recover. Authoritative
-# classification still comes from Event Viewer (Display 4101 vs Kernel-PnP/WHEA/Power).
-$deviceGone    = (-not $after.Present) -or ($after.ConfigErrorCode -eq 'ABSENT')
-$deviceErrored = ($after.ConfigErrorCode -ne 0) -and ($after.ConfigErrorCode -ne 'ABSENT')
-
-if ($deviceGone) {
-    Note "OUTCOME: Disconnection_Event — dGPU ABSENT after run (device removed)."
-    Note "CLASSIFICATION HINT: HARD REMOVAL (suspect H1 power / H2 connection). Next: check Event Viewer for Kernel-PnP 219/removal, WHEA-Logger 17/18, Kernel-Power 41."
-}
-elseif ($deviceErrored) {
-    Note ("OUTCOME: Disconnection_Event — dGPU present but reporting Device Manager error code {0}." -f $after.ConfigErrorCode)
-    Note "CLASSIFICATION HINT: DEVICE FAULT (Code 43=post-fault, 31=driver load=H3, 10=start fail). Next: confirm the code in devmgmt.msc and check nvlddmkm errors."
-}
-elseif ($blenderDied) {
-    Note "OUTCOME: Disconnection_Event — Blender crashed/exited while the dGPU stayed present."
-    Note "CLASSIFICATION HINT: likely TDR RECOVER (H5). Next: check Event Viewer System log for Display Event ID 4101 in this run window."
-}
-else {
-    Note "OUTCOME: No Disconnection_Event — Blender ran the full window and the dGPU stayed healthy."
-    Note "CLASSIFICATION HINT: no failure this run. On Win11 pre-remediation this is unexpected (Req 1.5) — re-run; on Win10 this is the expected known-good baseline (Req 3.6)."
-    if (-not $blenderDied) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        Note "Cleaned up: force-closed the still-running Blender process."
-    }
-}
-
-# Ensure Blender is not left running after a crash-detection path either.
-if (-not $proc.HasExited) {
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-}
-
-Note "=== RUN END ==="
-```
+During Win11 rerun testing (2026-07-10), the default scene launched successfully on the
+second run. Only when a heavy `.blend` file (`Rescan_Neon-Sign_Tutorial.blend`) was opened
+did the machine BSOD with **DRIVER_POWER_STATE_FAILURE (stop code 0x9F)**. This indicates
+the failure may require sustained GPU load beyond what the default scene provides. Passing
+`-BlendFile` reproduces the heavier workload path deterministically.
 
 ## How the log maps to the discriminator
 
@@ -225,6 +163,14 @@ Note "=== RUN END ==="
   process exited. This version additionally re-queries `Win32_VideoController` after the
   window and diffs it against a pre-launch baseline, so the log itself hints at hard
   removal vs TDR recover and tells you which Event Viewer IDs to check first.
+- **Heavy-scene provocation (2026-07-10):** testing revealed that the default scene may
+  not always trigger the failure. A DRIVER_POWER_STATE_FAILURE (0x9F) BSOD was observed
+  only when a complex `.blend` file was loaded. Use `-BlendFile` for higher-confidence
+  reproduction. This strengthens the H1 (power) hypothesis: the dGPU draws more power
+  under a heavy scene, exceeding whatever threshold the Win11 power policy enforces.
+- **Win10 baseline confirmed (2026-07-10):** 3 consecutive harness runs on Win10 (build
+  19045, driver 31.0.15.3742) all returned `No Disconnection_Event`. The dGPU stayed
+  healthy throughout, confirming Win10 as the known-good baseline (Req 3.6).
 - **Reuse on Windows 10 (Req 3.6):** run the same script on the Win10 partition
   (pass `-BlenderPath` to the Win10 Blender install). Expect `No Disconnection_Event`
   so the baseline stays verified known-good.

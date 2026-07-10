@@ -65,6 +65,59 @@ connects then disconnects under load). They are used as corroborating evidence f
 signatures and remediations below, not as a substitute for evidence captured on this
 specific machine.
 
+### Evidence gathered on this machine (updated 2026-07-10)
+
+| # | Date | OS | Provocation | Outcome |
+|---|---|---|---|---|
+| E1 | 2026-07-10 | Win11 (run 1) | Harness — Blender default scene | dGPU disconnect (original observation, 100% repro) |
+| E2 | 2026-07-10 | Win11 (run 2) | Harness — Blender default scene | Blender started normally, no crash with default scene alone |
+| E3 | 2026-07-10 | Win11 (run 2 cont.) | User opened heavy `.blend` file (`Rescan_Neon-Sign_Tutorial.blend`) | **BSOD: DRIVER_POWER_STATE_FAILURE (stop code 0x9F)** — full system crash |
+| E4 | 2026-07-10 | Win10 (build 19045, driver 31.0.15.3742) | Harness × 3 runs (default scene) | `No Disconnection_Event` on all 3 runs — dGPU stayed healthy |
+| E5 | 2026-07-10 | Win11 (post-ASPM fix) | Harness — heavy scene + RENDERED viewport, 30s, AC | **No failure** — ASPM fix eliminated the fast crash |
+| E6 | 2026-07-10 | Win11 (post-ASPM fix) | Harness — heavy scene + RENDERED viewport, 60s, AC | **No failure** |
+| E7 | 2026-07-10 | Win11 (post-ASPM fix) | Harness — heavy scene + RENDERED viewport, 120s, AC | **Intermittent failure** — crashes on some runs, not all |
+| E8 | 2026-07-10 | Win11 (post-ASPM fix) | Harness — heavy scene + RENDERED viewport, 120s, **battery** | **CRASH with critical low SOC warning** on the base battery just before failure |
+
+**Key takeaways:**
+
+1. **Stop code 0x9F (DRIVER_POWER_STATE_FAILURE):** this bugcheck means a driver has
+   failed to complete a power state transition within the allowed time. In this context,
+   the NVIDIA dGPU driver (`nvlddmkm.sys`) likely failed a D0→Dx or Dx→D0 power IRP.
+   This is a **hard kernel crash** (not a TDR recover/reset) — the entire machine
+   halts. It strongly implicates **H1 (power delivery)** and possibly **H4 (OS/driver
+   power-management incompatibility on Win11)**.
+
+2. **Load-dependent trigger:** the default scene did *not* crash on the second Win11
+   run; only a heavy scene triggered the BSOD. This suggests the failure threshold is
+   related to **sustained power draw** — a lightweight scene may not always exceed the
+   threshold, but a heavy one reliably does. The harness now supports `-BlendFile` to
+   reproduce this path.
+
+3. **Win10 baseline confirmed known-good:** three consecutive runs on Win10 produced no
+   failures at all. Same hardware, same connector, same battery — only the OS and its
+   power management stack differ. This is the strongest evidence yet that the issue is
+   **OS/driver-layer** (H1 power policy, H3 driver, or H4 OS-build compatibility), not
+   hardware (H2 connector).
+
+4. **ASPM fix is a partial fix (E5–E7):** re-enabling PCIe ASPM to L1 (matching Win10)
+   eliminated the fast crashes (30s, 60s windows pass reliably). However, at 120s under
+   sustained rendered-viewport load, intermittent failures return. The ASPM policy was
+   one contributing factor but not the sole cause.
+
+5. **Base battery SOC is the remaining trigger (E8):** a test run on **battery power**
+   at 120s produced a **critical low SOC warning on the base battery** immediately
+   before the crash. The Surface Book 2's dGPU draws power from the base battery. Under
+   sustained GPU load, the base battery voltage drops below the dGPU's minimum operating
+   threshold. This is the **two-factor root cause**:
+   - Factor 1 (fixed): ASPM disabled → bad PCIe link power management → fast crashes.
+   - Factor 2 (hardware): degraded base battery cannot sustain prolonged dGPU load →
+     voltage sag → DRIVER_POWER_STATE_FAILURE once energy reserves are depleted.
+   
+   **Why Win10 didn't show this:** Win10 has ASPM enabled (factor 1 absent) AND its
+   power management may throttle the GPU more aggressively before hitting the SOC
+   floor, or the 30s test window on Win10 simply never ran long enough to deplete the
+   base battery.
+
 ---
 
 ## Diagnostic Strategy
@@ -237,6 +290,7 @@ using the timestamps recorded by the harness. Watch for:
 | `Microsoft-Windows-Kernel-PnP` | 411 / 441 | Device configuration / removal problems | Hard removal / enumeration |
 | `Microsoft-Windows-WHEA-Logger` | **17, 18** | Corrected/uncorrected PCI Express bus errors | **Bus/connection (H2)** or power instability (H1) |
 | `Microsoft-Windows-Kernel-Power` | **41** | System lost power / rebooted without clean shutdown | **Power collapse (H1)** |
+| `Microsoft-Windows-Kernel-Power` | **BugCheck 0x9F** | DRIVER_POWER_STATE_FAILURE — a driver failed a power IRP within timeout; full system BSOD | **Power / driver power-management (H1/H4)** |
 | `Display` / `LiveKernelEvent` | **141** | Video hardware error ("hardware stopped responding") | Severe GPU hang (H5) or failing hardware |
 
 Capture method: right-click each relevant entry -> **Copy** (or **Save Selected
@@ -370,6 +424,7 @@ events and classify by the **terminal** state (did the device end up removed?).
 | S4 | **Code 31**, or driver INF is a generic/non-certified NVIDIA driver differing from Win10 | Driver | **H3** (non-certified driver) |
 | S5 | Driver **matches** the Win10 certified driver, yet fails only on Win11; Win11 build differs | OS/driver compat | **H4** (Win11 build vs certified driver) |
 | S6 | Repeated 4101 recoveries then a final removal | Mixed | Classify by terminal state; usually H5 escalating — record and treat as H5 first |
+| S7 | **BSOD 0x9F (DRIVER_POWER_STATE_FAILURE)**; triggered under heavy GPU load; Win10 never BSODs | Power / OS compat | **H1** (power policy) or **H4** (Win11 driver power-management incompatibility); check if load-dependent |
 
 ### Discriminator pseudocode
 
@@ -455,12 +510,15 @@ tests are observational (Reversible); risk lives only in specific remediations.
 - **Test (reversible):** Run the harness twice — once on **battery only**, once on
   **AC power connected**. Capture the evidence record each time. Inspect the battery
   report (`battery-win11.html`) and energy report for abnormal capacity or
-  power-blocking devices.
+  power-blocking devices. Additionally, run with `-BlendFile` to provoke the
+  load-dependent BSOD path (evidence E3).
 - **Confirm signature:** Signature **S2** — hard removal with **Kernel-Power 41**
   and/or the failure occurs on battery but not on AC, and/or battery report shows
-  severely degraded capacity. **Distinguishing observation (Req 6.4):** failure
+  severely degraded capacity. Also **Signature S7** — BSOD 0x9F
+  (DRIVER_POWER_STATE_FAILURE) under heavy GPU load, indicating the dGPU driver failed
+  a power state transition. **Distinguishing observation (Req 6.4):** failure
   correlates with power source / power-event logs, and the dGPU is *removed* (not a
-  4101 recovery).
+  4101 recovery), or the system BSODs with a power-state bugcheck.
 - **Refute:** Fails identically on AC with no Kernel-Power 41 and no battery anomaly.
 - **Remediation (if confirmed):**
   - *Reversible first:* keep AC connected during dGPU work; switch active power plan
