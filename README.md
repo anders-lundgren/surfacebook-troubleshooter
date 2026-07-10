@@ -4,8 +4,9 @@
 DRIVER_POWER_STATE_FAILURE BSOD within seconds of launching any GPU-heavy application
 on Windows 11 — this is the fix.**
 
-The problem is a two-part software misconfiguration. No hardware repair needed.
-Fully reversible. Takes about 10 minutes.
+The problem is a combination of software misconfiguration and age-related hardware
+degradation. No hardware repair needed — the software fixes compensate for all three
+causes. Fully reversible. Takes about 10 minutes.
 
 ---
 
@@ -21,14 +22,16 @@ powercfg /setdcvalueindex SCHEME_BALANCED SUB_PCIEXPRESS ASPM 2
 powercfg /setactive SCHEME_BALANCED
 ```
 
-### Step 2: Upgrade the NVIDIA driver from 461.40 to 537.42
+### Step 2: Upgrade the NVIDIA driver to the R535 branch (e.g. 537.42)
 
 ```powershell
 # From this repo (downloads, validates, installs, cleans up):
 .\scripts\install-driver.ps1
 ```
 
-Or manually: download [537.42 Game Ready Notebook Driver](https://www.nvidia.com/en-us/drivers/details/211710/)
+Or manually: download the latest R535-branch notebook driver for your GPU from
+[NVIDIA's driver page](https://www.nvidia.com/Download/index.aspx) (select GeForce
+GTX 1060 Notebook, Windows 11 64-bit, your language/region)
 → Run as Administrator → Custom → Clean Installation.
 
 ### Step 3: Reboot and verify
@@ -62,8 +65,9 @@ The GPU should remain stable indefinitely under load.
 
 ## Why It Happens
 
-The crash has **two independent causes** that combine to make the GPU unstable. Fixing
-only one may partially help; fixing both resolves it completely.
+The crash has **three contributing causes** that combine to make the GPU unstable.
+Fixing the software issues (Causes 1 and 2) compensates for the hardware degradation
+(Cause 3) without any physical repair.
 
 ### Cause 1: PCIe ASPM Disabled on Windows 11
 
@@ -77,26 +81,51 @@ and the GPU disconnects.
 
 **Fix:** `powercfg /setacvalueindex SCHEME_BALANCED SUB_PCIEXPRESS ASPM 2`
 
-### Cause 2: Stale OEM NVIDIA Driver (461.40, January 2021)
+### Cause 2: Stale OEM NVIDIA Driver
 
 Microsoft's last certified Surface Book 2 GPU driver is **461.40** (R460 branch,
-January 2021). Meanwhile, the same machine's Windows 10 partition runs **537.42**
-(R535 branch, September 2023) — a driver that's 2.5 years newer, 76+ versions ahead,
-and contains critical power management improvements for laptop GPUs.
+January 2021). This driver lacks critical power management improvements that later
+branches introduced for laptop GPUs. The R535 Production Branch (e.g. 537.42,
+September 2023) brings:
 
-The R535 driver brings:
 - **WDDM 3.1** (vs 2.7) — better F-state/P-state power management
 - Improved PCIe power state handling under sustained load
 - Better Optimus switching and thermal throttling
 - Active power draw management that prevents battery-drain-induced disconnects
 
-The Surface Book 2 uses a non-standard NVIDIA installation that only accepts OEM-channel
-drivers via Windows Update. However, the generic NVIDIA 537.42 notebook driver
-explicitly supports GTX 1060 Notebooks and Windows 11 — it installs fine via the
-standard NVIDIA installer or Device Manager.
+The old driver cannot gracefully handle power delivery fluctuations that were never
+a problem when the battery was new — but become critical as the battery degrades
+(see Cause 3).
 
-**Fix:** Install [537.42 notebook driver](https://www.nvidia.com/en-us/drivers/details/211710/)
-(WHQL-signed, explicitly supports GTX 1060 Notebook + Windows 11).
+The Surface Book 2 uses a non-standard NVIDIA installation that only accepts OEM-channel
+drivers via Windows Update. However, the generic NVIDIA notebook driver from the R535
+branch explicitly supports GTX 1060 Notebooks and Windows 11 — it installs fine via
+the standard NVIDIA installer or Device Manager.
+
+**Fix:** Install the latest R535-branch notebook driver for your region from
+[NVIDIA's driver page](https://www.nvidia.com/Download/index.aspx) (select GeForce
+GTX 1060 Notebook, Windows 11 64-bit). Use Custom → Clean Installation.
+
+### Cause 3: Age-Related Battery Degradation
+
+The Surface Book 2's detachable base contains both the dGPU and its own battery. After
+years of use, this battery's capacity and peak current delivery degrade. Under sustained
+GPU load, the base battery can no longer supplement AC power delivery as smoothly as it
+could when new.
+
+On Windows 10 with the newer driver, this degradation is invisible — the R535 driver
+actively manages power draw during sustained load, throttling gracefully rather than
+allowing a hard disconnect. On Windows 11 with the old 461.40 driver and ASPM disabled,
+the system has no way to compensate: the GPU demands more power than the degraded
+battery can sustain during transitions, and the PCIe link drops.
+
+**This is why the problem appears on older Surface Book 2 units** — when new, the
+hardware headroom masked the software misconfiguration. Battery degradation is the
+trigger that makes the latent software issues fatal.
+
+**Fix:** No hardware repair needed. The ASPM and driver fixes above restore the
+software's ability to manage power delivery, compensating for the degraded battery.
+The GPU remains stable under full load on both AC and battery power.
 
 ---
 
@@ -137,6 +166,12 @@ no power plan changes, no other tweaks):
 | Blender rendered viewport | 120 seconds | PASS |
 | FurMark GPU stress test | Full benchmark | PASS |
 
+**Tested on:** Surface Book 2 15" (i7-8650U, GTX 1060, 16 GB), Windows 11 24H2,
+driver 537.42 (international DCH WHQL package). The fix should apply to any Surface
+Book 2 with the same dGPU regardless of specific Windows 11 build or regional driver
+package — the root causes (ASPM misconfiguration, stale OEM driver, battery
+degradation) are hardware/OS-level and not region-specific.
+
 ---
 
 ## What You DON'T Need
@@ -149,8 +184,9 @@ These are commonly suggested "fixes" online that don't address the root cause:
   for ASPM to work).
 - ❌ **Disabling hardware-accelerated GPU scheduling** — unrelated to this failure mode.
 - ❌ **Underclocking the GPU** — the hardware is fine; the software is misconfigured.
-- ❌ **Battery replacement** — while the base battery may be degraded, the disconnect
-  happens on AC power too. The driver manages power draw correctly once updated.
+- ❌ **Battery replacement** — battery degradation is a real contributing factor (see
+  Cause 3), but the software fixes compensate for it. The driver manages power draw
+  correctly once updated, keeping the GPU stable on both AC and battery.
 
 ---
 
@@ -183,8 +219,11 @@ Registry:    All defaults (no TDR overrides needed)
 - **It's not OEM-certified for Surface Book 2** — Microsoft stopped updating the
   NVIDIA driver at 461.40. However, 537.42 is WHQL-signed by NVIDIA and explicitly
   lists "GeForce GTX 1060 (Notebooks)" in its supported products.
-- **The "international" package is the correct one.** File:
-  `537.42-notebook-win10-win11-64bit-international-dch-whql.exe`
+- **Download the correct regional package from NVIDIA's driver page.** Select your
+  GPU (GeForce GTX 1060 Notebook), OS (Windows 11 64-bit), and language/region.
+  The filename will follow the pattern
+  `537.42-notebook-win10-win11-64bit-<language>-dch-whql.exe`.
+  (This repo's install script uses the "international" variant.)
 - **Reversible:** System Restore point is created before installation. Can also use
   Device Manager → Roll Back Driver, or DDU in Safe Mode.
 
